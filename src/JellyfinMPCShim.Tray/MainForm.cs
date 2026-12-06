@@ -108,7 +108,15 @@ public partial class MainForm : Form, IJellyfinMessageHandler
 
     private async void exitToolStripMenuItem_Click(object sender, EventArgs e)
     {
-        await _jellyfinClient.Stop();    }
+        try
+        {
+            await _jellyfinClient.Stop();
+        }
+        finally
+        {
+            _hostlLifetime.StopApplication();
+        }
+    }
 
     private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
     {
@@ -161,10 +169,28 @@ public partial class MainForm : Form, IJellyfinMessageHandler
         groupsToolStripMenuItem.DropDownItems.Clear();
         if (!_jellyfinClient.IsConnected)
         {
+            if (connectionToolStripMenuItem.Visible)
+            {
+                connectionToolStripMenuItem.Text = $"Reconnecting to {Settings.Default.JellyfinHost}...";
+            }
             return;
         }
 
-        var groups = await _jellyfinClient.SyncPlayGetGroups();
+        if (connectionToolStripMenuItem.Visible)
+        {
+            connectionToolStripMenuItem.Text = $"Connected to {Settings.Default.JellyfinHost}";
+        }
+
+        List<GroupInfoDto>? groups;
+        try
+        {
+            groups = await _jellyfinClient.SyncPlayGetGroups();
+        }
+        catch
+        {
+            return;
+        }
+
         if (groups == null)
         {
             return;
@@ -259,8 +285,8 @@ public partial class MainForm : Form, IJellyfinMessageHandler
 
     public Task HandleStop()
     {
-        //Shutdown application when Jellyfin connection is stopped
-        _hostlLifetime.StopApplication();
+        // Lost connections are re-established by the JellyfinClient, the application is only
+        // closed through the exit menu item
         return Task.CompletedTask;
     }
 

@@ -22,7 +22,20 @@ internal class JellyfinClient : IJellyfinClient
     private int _timeout = 60;
     private readonly List<IJellyfinMessageHandler> _messageHandlers = new();
     private string? _host;
+    private string? _username;
+    private string? _password;
     private CancellationTokenSource? _cts;
+    private int _reconnecting;
+    private DateTime _lastMessageReceived;
+
+    private static readonly TimeSpan[] s_reconnectDelays =
+    {
+        TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30),
+        TimeSpan.FromSeconds(60)
+    };
+
+    private static readonly TimeSpan s_watchdogInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_logoutTimeout = TimeSpan.FromSeconds(5);
 
     private static readonly JsonSerializerOptions s_serializerOptions = new JsonSerializerOptions
     {
@@ -45,22 +58,41 @@ internal class JellyfinClient : IJellyfinClient
 
     public async Task Start(string host, string username, string password, CancellationToken stoppingToken = default)
     {
-        if (_session != null)
+        if (_cts is { IsCancellationRequested: false })
         {
             throw new InvalidOperationException("JellyfinClient already started");
         }
 
         _host = host;
+        _username = username;
+        _password = password;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var cancellationToken = _cts.Token;
 
-        _jellyfinSdkSettings.SetServerUrl(host);
+        try
+        {
+            await Connect(cancellationToken);
+        }
+        catch
+        {
+            await _cts.CancelAsync();
+            throw;
+        }
+
+        _ = Task.Run(() => HandleWebsockeMessages(cancellationToken), cancellationToken);
+        _ = Task.Run(() => Watchdog(cancellationToken), cancellationToken);
+    }
+
+    private async Task Connect(CancellationToken cancellationToken)
+    {
+        _jellyfinSdkSettings.SetServerUrl(_host);
         _logger.LogDebug("Connecting  to {host}", _jellyfinSdkSettings.ServerUrl);
-        var systemInfo = await _jellyfinApiClient.System.Info.Public.GetAsync(cancellationToken: stoppingToken);
+        var systemInfo = await _jellyfinApiClient.System.Info.Public.GetAsync(cancellationToken: cancellationToken);
         _logger.LogDebug("Connected to {host} {name} {version}", _jellyfinSdkSettings.ServerUrl, systemInfo.ServerName,
             systemInfo.Version);
         var authenticationResult = await _jellyfinApiClient.Users.AuthenticateByName.PostAsync(
-            new AuthenticateUserByName { Username = username, Pw = password }, cancellationToken: stoppingToken);
-        _session = authenticationResult.SessionInfo;
+            new AuthenticateUserByName { Username = _username, Pw = _password }, cancellationToken: cancellationToken);
+        var session = authenticationResult.SessionInfo;
         _jellyfinSdkSettings.SetAccessToken(authenticationResult.AccessToken);
         _logger.LogDebug("Logged in as {name} (ID {id})", authenticationResult.User.Name, authenticationResult.User.Id);
         await _jellyfinApiClient.Sessions.Capabilities.Full.PostAsync(new ClientCapabilitiesDto
@@ -93,31 +125,109 @@ internal class JellyfinClient : IJellyfinClient
                 GeneralCommandType.PlayMediaSource
             },
             SupportsMediaControl = true
-        });
+        }, cancellationToken: cancellationToken);
 
-        var uri = new Url(host);
+        var uri = new Url(_host);
         uri.Scheme = uri.Scheme == "https" ? "wss" : "ws";
         uri.AppendPathSegment("socket").SetQueryParams(new { api_key = _jellyfinSdkSettings.AccessToken });
         _logger.LogDebug("Starting websocke client {uri}", uri);
-        _wsc = new WebsocketClient(uri.ToUri());
-        _wsc.MessageReceived.Subscribe(info =>
+        // Reconnection is handled by Reconnect(), which also re-authenticates and re-sends the capabilities
+        var wsc = new WebsocketClient(uri.ToUri()) { IsReconnectionEnabled = false };
+        wsc.MessageReceived.Subscribe(info =>
         {
+            _lastMessageReceived = DateTime.UtcNow;
             _logger.LogDebug("Websocket message received {text}", info.Text);
-            _queue.Writer.WriteAsync(info, _cts.Token);
+            _queue.Writer.WriteAsync(info, cancellationToken);
         });
-        _wsc.DisconnectionHappened.Subscribe(info =>
+        wsc.DisconnectionHappened.Subscribe(info => OnDisconnectionHappened(wsc, info));
+        try
         {
-            _logger.LogWarning("Websocket disconnection happened {type} {exception}", info.Type, info.Exception);
-            if (IsConnected && info.Type != DisconnectionType.Exit)
+            await wsc.StartOrFail();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            wsc.Dispose();
+            throw;
+        }
+
+        _lastMessageReceived = DateTime.UtcNow;
+        _wsc = wsc;
+        _session = session;
+    }
+
+    private void OnDisconnectionHappened(WebsocketClient wsc, DisconnectionInfo info)
+    {
+        if (!ReferenceEquals(wsc, _wsc) || info.Type is DisconnectionType.Exit or DisconnectionType.ByUser)
+        {
+            _logger.LogDebug("Websocket disconnection happened {type}", info.Type);
+            return;
+        }
+
+        _logger.LogWarning("Websocket disconnection happened {type} {exception}", info.Type, info.Exception);
+        _ = Reconnect($"websocket {info.Type}");
+    }
+
+    private async Task Reconnect(string reason)
+    {
+        if (Interlocked.Exchange(ref _reconnecting, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            var cancellationToken = _cts?.Token ?? new CancellationToken(true);
+            _session = null;
+            var oldWsc = _wsc;
+            _wsc = null;
+            oldWsc?.Dispose();
+
+            _logger.LogWarning("Connection to Jellyfin lost ({reason}), reconnecting", reason);
+            for (var attempt = 1; !cancellationToken.IsCancellationRequested; attempt++)
             {
-                _ = Stop();
+                await Task.Delay(s_reconnectDelays[Math.Min(attempt - 1, s_reconnectDelays.Length - 1)],
+                    cancellationToken);
+                try
+                {
+                    await Connect(cancellationToken);
+                    _logger.LogInformation("Reconnected to Jellyfin after {attempts} attempt(s)", attempt);
+                    return;
+                }
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Reconnect attempt {attempt} failed: {message}", attempt, e.Message);
+                }
             }
-        });
-        _ = Task.Run(async () =>
+        }
+        catch (OperationCanceledException)
         {
-            await HandleWebsockeMessages(_cts.Token);
-        }, _cts.Token);
-        await _wsc.Start();
+            // Stopped while reconnecting
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Reconnecting to Jellyfin failed");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _reconnecting, 0);
+        }
+    }
+
+    private async Task Watchdog(CancellationToken cancellationToken)
+    {
+        // The server answers our keep alive messages, if nothing arrives for a while the connection
+        // is dead without the socket noticing it (e.g. a NAT or proxy silently dropping it).
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            await Task.Delay(s_watchdogInterval, cancellationToken);
+            var timeout = TimeSpan.FromSeconds(Math.Max(_timeout * 2, 120));
+            if (_wsc != null && Volatile.Read(ref _reconnecting) == 0 &&
+                DateTime.UtcNow - _lastMessageReceived > timeout)
+            {
+                _ = Reconnect($"no message received for {timeout}");
+            }
+        }
     }
 
     private async Task HandleWebsockeMessages(CancellationToken cancellationToken)
@@ -143,14 +253,20 @@ internal class JellyfinClient : IJellyfinClient
             await _cts.CancelAsync();
         }
 
-        _wsc?.Dispose();
+        var wsc = _wsc;
         _wsc = null;
+        wsc?.Dispose();
         try
         {
             if (_session != null)
             {
-                await _jellyfinApiClient.Sessions.Logout.PostAsync();
+                using var logoutCts = new CancellationTokenSource(s_logoutTimeout);
+                await _jellyfinApiClient.Sessions.Logout.PostAsync(cancellationToken: logoutCts.Token);
             }
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "Logout from Jellyfin failed");
         }
         finally
         {
