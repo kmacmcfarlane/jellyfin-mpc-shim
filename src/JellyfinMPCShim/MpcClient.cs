@@ -16,8 +16,10 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
     private readonly ILogger<MpcClient> _logger;
     private readonly IJellyfinClient _jellyfinClient;
     private readonly IOptions<MpcClientOptions> _mpcClientOptions;
-    private Media? _media;
-    private Info? _lastState;
+    // The item MPC was last asked to play, and what has been reported to Jellyfin for it.
+    // Replaced as a whole on every play request; only touched under _playbackLock.
+    private Playback? _playback;
+    private readonly SemaphoreSlim _playbackLock = new(1, 1);
     private MPCHomeCinema? _mpc;
     private MPCHomeCinemaObserver? _mpcObserver;
     private string? _path;
@@ -41,10 +43,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
     public async Task Start(string path, int port)
     {
         _path = path;
-        if (_mpcObserver != null)
-        {
-            _mpcObserver.Stop();
-        }
+        StopObserver();
 
         _mpc = new MPCHomeCinema($"http://localhost:{port}");
         _jellyfinClient.AddMessageHandler(this);
@@ -75,8 +74,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
 
     private async Task StartObserver()
     {
-        _mpcObserver?.Stop();
-        _mpcObserver = null;
+        StopObserver();
 
         var mpcObserver = new MPCHomeCinemaObserver(_mpc);
         mpcObserver.PropertyChanged += MpcObserverOnPropertyChanged;
@@ -90,6 +88,78 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
         {
             _logger.LogError(ex, "Failed to start MPC observer");
         }
+    }
+
+    // The observer polls forever, raising Error on every failed poll, until it is stopped.
+    // Stop it whenever MPC goes away; PlayMedia starts a new one once MPC is back.
+    private void StopObserver()
+    {
+        var observer = _mpcObserver;
+        _mpcObserver = null;
+        if (observer == null)
+        {
+            return;
+        }
+
+        observer.PropertyChanged -= MpcObserverOnPropertyChanged;
+        observer.Error -= MpcObserverOnError;
+        observer.Stop();
+    }
+
+    // Makes sure MPC is running and observed: starts it if it isn't reachable, and
+    // (re)starts the observer if none is running.
+    private async Task EnsureMpcRunning()
+    {
+        _ = _mpc ?? throw new InvalidOperationException("MpcClient has not been started");
+
+        try
+        {
+            await _mpc.GetInfo();
+        }
+        catch (Exception e)
+        {
+            _logger.LogInformation("MPC is not reachable ({message})", e.Message);
+            StopObserver();
+            //Wenn MPC nicht läuft, dann starten probieren
+            if (!string.IsNullOrWhiteSpace(_path) && File.Exists(_path))
+            {
+                _logger.LogInformation("Starting mpc {path}", _path);
+                var p = Process.Start(_path);
+                try
+                {
+                    p.WaitForInputIdle();
+                }
+                catch (InvalidOperationException)
+                {
+                    // No message loop (yet); the web interface wait below covers it
+                }
+
+                await WaitForWebInterface();
+            }
+        }
+
+        if (_mpcObserver == null)
+        {
+            await StartObserver();
+        }
+    }
+
+    private async Task WaitForWebInterface()
+    {
+        for (var i = 0; i < 20; i++)
+        {
+            try
+            {
+                await _mpc!.GetInfo();
+                return;
+            }
+            catch
+            {
+                await Task.Delay(500);
+            }
+        }
+
+        _logger.LogWarning("MPC web interface did not come up");
     }
 
     public async Task HandlePlay(JellyfinWebsockeMessage<PlayRequest> message)
@@ -108,8 +178,11 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
     {
         _ = _mpc ?? throw new InvalidOperationException("MpcClient has not been started");
 
-        _media = media;
-        var uri = await _media.Video.GetPlaybackUrl();
+        // Whatever was playing is being replaced: report it stopped where it was, and stop
+        // routing MPC events to it before anything slow happens.
+        await FinishPlayback(null, "another item was requested");
+
+        var uri = await media.Video.GetPlaybackUrl();
 
         var filename = Path.GetRandomFileName() + ".m3u";
         //Create M3U Playlist
@@ -128,21 +201,17 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
             await write.WriteAsync(uri.ToString());
         }
 
+        await EnsureMpcRunning();
+
+        // Only now does this item become the one MPC events are reported for.
+        await _playbackLock.WaitAsync();
         try
         {
-            await _mpc.GetInfo();
+            _playback = new Playback(media, uri.ToString());
         }
-        catch (Exception e)
+        finally
         {
-            _logger.LogError(e, "Failed to get MPC status");
-            //Wenn MPC nicht läuft, dann starten probieren
-            if (!string.IsNullOrWhiteSpace(_path) && File.Exists(_path))
-            {
-                _logger.LogInformation("Starting mpc {path}", _path);
-                var p = Process.Start(_path);
-                p.WaitForInputIdle();
-                await StartObserver();
-            }
+            _playbackLock.Release();
         }
 
         try
@@ -159,7 +228,6 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
 
             if (startPosition > 0)
             {
-                await SetPosition(startPosition);
                 var pos = TimeSpan.FromTicks(startPosition);
                 pos = TimeSpan.FromSeconds(Math.Round(pos.TotalSeconds));
                 result = await _mpc.SetPosition(pos);
@@ -180,13 +248,14 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
 
         var pos = TimeSpan.FromTicks(startPosition);
         pos = TimeSpan.FromSeconds(Math.Round(pos.TotalSeconds));
-        if (_lastState != null)
+        var lastInfo = _playback?.LastInfo;
+        if (lastInfo != null)
         {
-            if (pos.TotalMilliseconds > _lastState.Position.TotalMilliseconds - 5000 &&
-                pos.TotalMilliseconds < _lastState.Position.TotalMilliseconds + 5000)
+            if (pos.TotalMilliseconds > lastInfo.Position.TotalMilliseconds - 5000 &&
+                pos.TotalMilliseconds < lastInfo.Position.TotalMilliseconds + 5000)
             {
                 //Wenn die Position innerhalb von 5 sek liegt, kein Seek machen
-                return new Result { Info = _lastState };
+                return new Result { Info = lastInfo };
             }
         }
 
@@ -348,7 +417,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
                     await _mpc.StopAsync();
                     break;
                 case SendCommandType.Seek:
-                    await _jellyfinClient.SyncPlayBuffering((_lastState?.State ?? State.Stoped) == State.Playing,
+                    await _jellyfinClient.SyncPlayBuffering((_playback?.LastInfo?.State ?? State.Stoped) == State.Playing,
                         syncPlayCommandMessage.Data.PlaylistItemId,
                         syncPlayCommandMessage.Data.PositionTicks ?? 0);
                     result = await SetPosition(syncPlayCommandMessage.Data.PositionTicks ?? 0);
@@ -380,33 +449,129 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
         return Task.CompletedTask;
     }
 
-    private async void MpcObserverOnError(object sender, ExceptionEventArgs e)
+    // One item played in MPC, and what Jellyfin has been told about it. Jellyfin gets one
+    // Start when MPC first shows the file playing or paused, progress after that, and one
+    // Stopped with the last position MPC showed for this file.
+    private sealed class Playback
     {
-        var media = _media;
-        _media = null;
-        //Communication with MPC failed. Mark playback as stopped
-        if (media != null)
+        public Playback(Media media, string url)
         {
-            await _jellyfinClient.ReportPlaybackStopped(new PlaybackStopInfo
-            {
-                MediaSourceId = media.Video.MediaSource?.Id,
-                PlaySessionId = media.Video.PlaySessionId,
-                ItemId = media.Video.Id,
-                PositionTicks = (_lastState != null)
-                    ? TimeSpan.FromMilliseconds(_lastState.PositionMillisec).Ticks
-                    : null
-            });
+            Media = media;
+            Url = url;
         }
 
-        if (_syncPlay)
+        public Media Media { get; }
+        public string Url { get; }
+        public bool Started { get; set; }
+        public bool Finished { get; set; }
+        public Info? LastInfo { get; set; }
+    }
+
+    // Ends the current playback: reports it stopped (if it was ever reported started) with the
+    // last position MPC showed for it, and stops routing MPC events to it. When expected is
+    // given, only that playback is ended.
+    private async Task FinishPlayback(Playback? expected, string reason)
+    {
+        Playback? playback;
+        await _playbackLock.WaitAsync();
+        try
         {
+            playback = _playback;
+            if (playback == null || (expected != null && playback != expected))
+            {
+                return;
+            }
+
+            _playback = null;
+            await ReportStopped(playback, reason);
+        }
+        catch (Exception ex)
+        {
+            // Never let a failed report keep the next item from playing
+            _logger.LogError(ex, "Failed to report playback stopped");
+        }
+        finally
+        {
+            _playbackLock.Release();
+        }
+    }
+
+    // Caller holds _playbackLock.
+    private async Task ReportStopped(Playback playback, string reason)
+    {
+        if (playback.Finished)
+        {
+            return;
+        }
+
+        playback.Finished = true;
+        if (!playback.Started || playback.LastInfo == null)
+        {
+            // Jellyfin was never told this started; a Stopped now would only mark it played
+            _logger.LogInformation("Playback of {item} ended before it started ({reason})", playback.Media.Video.Id,
+                reason);
+            return;
+        }
+
+        _logger.LogInformation("Playback of {item} stopped at {position} ({reason})", playback.Media.Video.Id,
+            playback.LastInfo.Position, reason);
+        await _jellyfinClient.ReportPlaybackStopped(new PlaybackStopInfo
+        {
+            MediaSourceId = playback.Media.Video.MediaSource?.Id,
+            PlaySessionId = playback.Media.Video.PlaySessionId,
+            ItemId = playback.Media.Video.Id,
+            PositionTicks = playback.LastInfo.Position.Ticks
+        });
+
+        if (_syncPlay && _syncPlayState != State.Stoped)
+        {
+            _syncPlayState = State.Stoped;
             await _jellyfinClient.SyncPlayStop();
         }
     }
 
-    private PlaybackProgressInfo GetProgessInfo(Info info)
+    private async void MpcObserverOnError(object sender, ExceptionEventArgs e)
     {
-        _ = _media ?? throw new InvalidOperationException("No media");
+        try
+        {
+            if (sender != _mpcObserver)
+            {
+                return;
+            }
+
+            // One failed poll may be a hiccup; check once more before treating MPC as gone
+            try
+            {
+                await _mpc!.GetInfo();
+                return;
+            }
+            catch
+            {
+                // MPC is gone
+            }
+
+            if (sender != _mpcObserver)
+            {
+                return;
+            }
+
+            // Captured now: by the time the lock is free, a new play request may have replaced it
+            var playback = _playback;
+            _logger.LogInformation("Lost contact with MPC ({message})", e.Exception?.Message);
+            StopObserver();
+            if (playback != null)
+            {
+                await FinishPlayback(playback, "MPC closed");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error handling MPC disconnect");
+        }
+    }
+
+    private PlaybackProgressInfo GetProgessInfo(Playback playback, Info info)
+    {
         return new PlaybackProgressInfo
         {
             VolumeLevel = info.VolumeLevel,
@@ -415,93 +580,114 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
             RepeatMode = PlaybackProgressInfo_RepeatMode.RepeatNone,
             PositionTicks = info.Position.Ticks,
             PlayMethod = PlaybackProgressInfo_PlayMethod.DirectStream,
-            PlaySessionId = _media.Video.PlaySessionId,
-            MediaSourceId = _media.Video.MediaSource?.Id,
+            PlaySessionId = playback.Media.Video.PlaySessionId,
+            MediaSourceId = playback.Media.Video.MediaSource?.Id,
             CanSeek = true,
-            ItemId = _media.Video.Id
+            ItemId = playback.Media.Video.Id
         };
     }
 
     private async void MpcObserverOnPropertyChanged(object sender, PropertyChangedEventArgs args)
     {
-        if (_media == null)
+        try
+        {
+            if (sender != _mpcObserver)
+            {
+                return;
+            }
+
+            await _playbackLock.WaitAsync();
+            try
+            {
+                await HandleMpcInfo(args.Property, args.NewInfo);
+            }
+            finally
+            {
+                _playbackLock.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error reporting MPC {property} change to Jellyfin", args.Property);
+        }
+    }
+
+    // Caller holds _playbackLock.
+    private async Task HandleMpcInfo(Property property, Info info)
+    {
+        var playback = _playback;
+        if (playback == null || playback.Finished)
         {
             return;
         }
 
-        if (await _media.Video.GetPlaybackUrl() != args.NewInfo.FilePath)
+        if (info.FilePath != playback.Url)
+        {
+            // Before the start this is MPC still showing the previous file. After it, MPC has
+            // moved on (another file opened, or the file closed at the end).
+            if (playback.Started)
+            {
+                _playback = null;
+                await ReportStopped(playback, "MPC left the file");
+            }
+
+            return;
+        }
+
+        if (info.State == State.Stoped)
+        {
+            // MPC resets the position on stop, so the stop is reported at the last position seen
+            if (playback.Started)
+            {
+                _playback = null;
+                await ReportStopped(playback, "stopped in MPC");
+            }
+
+            return;
+        }
+
+        if (info.State != State.Playing && info.State != State.Paused)
         {
             return;
         }
 
-        _lastState = args.NewInfo;
+        playback.LastInfo = info;
 
-        switch (args.Property)
+        if (!playback.Started)
         {
-            case Property.File:
-                break;
-            case Property.State:
-                switch (args.NewInfo.State)
-                {
-                    case State.Stoped:
-                        var playbackStopInfo = new PlaybackStopInfo
-                        {
-                            MediaSourceId = _media.Video.MediaSource?.Id,
-                            PlaySessionId = _media.Video.PlaySessionId,
-                            ItemId = _media.Video.Id,
-                            PositionTicks = args.OldInfo.Position.Ticks
-                        };
-                        _media = null;
-                        await _jellyfinClient.ReportPlaybackStopped(playbackStopInfo);
-                        if (_syncPlay && _syncPlayState != State.Stoped)
-                        {
-                            _syncPlayState = State.Stoped;
-                            await _jellyfinClient.SyncPlayStop();
-                        }
-                        break;
-                    case State.Playing:
-                        var playbackStartInfo = new PlaybackStartInfo
-                        {
-                            VolumeLevel = args.NewInfo.VolumeLevel,
-                            IsMuted = args.NewInfo.Muted,
-                            IsPaused = args.NewInfo.State == State.Paused,
-                            RepeatMode = PlaybackStartInfo_RepeatMode.RepeatNone,
-                            PositionTicks = args.NewInfo.Position.Ticks,
-                            PlaybackStartTimeTicks = DateTime.Now.Ticks,
-                            PlayMethod = PlaybackStartInfo_PlayMethod.DirectStream,
-                            PlaySessionId = _media.Video.PlaySessionId,
-                            MediaSourceId = _media.Video.MediaSource?.Id,
-                            CanSeek = true,
-                            ItemId = _media.Video.Id,
-                        };
-                        await _jellyfinClient.ReportPlaybackStart(playbackStartInfo);
-                        if (_syncPlay && _syncPlayState != State.Playing)
-                        {
-                            _syncPlayState = State.Playing;
-                            await _jellyfinClient.SyncPlayUnpause();
-                        }
+            playback.Started = true;
+            await _jellyfinClient.ReportPlaybackStart(new PlaybackStartInfo
+            {
+                VolumeLevel = info.VolumeLevel,
+                IsMuted = info.Muted,
+                IsPaused = info.State == State.Paused,
+                RepeatMode = PlaybackStartInfo_RepeatMode.RepeatNone,
+                PositionTicks = info.Position.Ticks,
+                PlaybackStartTimeTicks = DateTime.Now.Ticks,
+                PlayMethod = PlaybackStartInfo_PlayMethod.DirectStream,
+                PlaySessionId = playback.Media.Video.PlaySessionId,
+                MediaSourceId = playback.Media.Video.MediaSource?.Id,
+                CanSeek = true,
+                ItemId = playback.Media.Video.Id,
+            });
+        }
+        else if (property is Property.State or Property.Possition)
+        {
+            await _jellyfinClient.ReportPlaybackProgress(GetProgessInfo(playback, info));
+        }
 
-                        break;
-                    case State.Paused:
-                        await _jellyfinClient.ReportPlaybackProgress(GetProgessInfo(args.NewInfo));
-                        if (_syncPlay && _syncPlayState != State.Paused)
-                        {
-                            _syncPlayState = State.Paused;
-                            await _jellyfinClient.SyncPlayPause();
-                        }
-                        break;
-                    case State.None:
-                        break;
-                    default:
-                        throw new ArgumentOutOfRangeException();
-                }
-
-                break;
-            case Property.Possition:
-                await _jellyfinClient.ReportPlaybackProgress(GetProgessInfo(args.NewInfo));
-                break;
-            default:
-                throw new ArgumentOutOfRangeException();
+        if (property == Property.State)
+        {
+            if (info.State == State.Playing && _syncPlay && _syncPlayState != State.Playing)
+            {
+                _syncPlayState = State.Playing;
+                await _jellyfinClient.SyncPlayUnpause();
+            }
+            else if (info.State == State.Paused && _syncPlay && _syncPlayState != State.Paused)
+            {
+                _syncPlayState = State.Paused;
+                await _jellyfinClient.SyncPlayPause();
+            }
         }
     }
 }
