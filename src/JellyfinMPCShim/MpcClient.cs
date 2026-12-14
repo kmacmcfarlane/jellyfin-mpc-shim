@@ -129,6 +129,9 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
         {
             _logger.LogInformation("MPC is not reachable ({message})", e.Message);
             StopObserver();
+            // A hung MPC can refuse connections too, once its web server stops accepting them and
+            // the backlog fills up. It still holds the port, so a new MPC could not take it over.
+            await CloseStuckMpc();
             await StartMpc();
         }
 
@@ -138,7 +141,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
         }
     }
 
-    // Closes the MPC that holds the web interface port without answering. Only MPC processes
+    // Closes an MPC that is stuck, before a new one is started. Only MPC processes
     // started from the configured path are considered, and of those only ones that are stuck:
     // no window left, or a window that stopped responding. Another MPC that still works (one
     // the user opened for something else) is left alone.
@@ -158,6 +161,12 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
                 {
                     if (!string.Equals(process.MainModule?.FileName, path, StringComparison.OrdinalIgnoreCase))
                     {
+                        continue;
+                    }
+
+                    if (DateTime.Now - process.StartTime < TimeSpan.FromSeconds(30))
+                    {
+                        // Still starting up (no window yet), not stuck
                         continue;
                     }
 
