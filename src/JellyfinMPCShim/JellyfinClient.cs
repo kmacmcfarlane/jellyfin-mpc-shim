@@ -129,7 +129,8 @@ internal class JellyfinClient : IJellyfinClient
 
         var uri = new Url(_host);
         uri.Scheme = uri.Scheme == "https" ? "wss" : "ws";
-        uri.AppendPathSegment("socket").SetQueryParams(new { api_key = _jellyfinSdkSettings.AccessToken });
+        // ApiKey works on 10.10 and later; api_key is legacy and off by default from Jellyfin 12
+        uri.AppendPathSegment("socket").SetQueryParams(new { ApiKey = _jellyfinSdkSettings.AccessToken });
         _logger.LogDebug("Starting websocke client {uri}", uri);
         // Reconnection is handled by Reconnect(), which also re-authenticates and re-sends the capabilities
         var wsc = new WebsocketClient(uri.ToUri()) { IsReconnectionEnabled = false };
@@ -315,7 +316,7 @@ internal class JellyfinClient : IJellyfinClient
                 .AppendPathSegment("stream")
                 .SetQueryParams(new
                 {
-                    @static = true, MediaSourceId = mediaSource.Id, api_key = _jellyfinSdkSettings.AccessToken
+                    @static = true, MediaSourceId = mediaSource.Id, ApiKey = _jellyfinSdkSettings.AccessToken
                 });
         }
 
