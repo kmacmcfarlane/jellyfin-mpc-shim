@@ -341,6 +341,12 @@ internal class JellyfinClient : IJellyfinClient
 
     public void AddMessageHandler(IJellyfinMessageHandler messageHandler)
     {
+        // MpcClient.Start registers itself again each time the settings are saved, once is enough
+        if (_messageHandlers.Contains(messageHandler))
+        {
+            return;
+        }
+
         _messageHandlers.Add(messageHandler);
     }
 
