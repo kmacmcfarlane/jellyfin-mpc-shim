@@ -20,7 +20,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
     // Replaced as a whole on every play request; only touched under _playbackLock.
     private Playback? _playback;
     private readonly SemaphoreSlim _playbackLock = new(1, 1);
-    private MPCHomeCinema? _mpc;
+    private MpcConnection? _mpc;
     private MPCHomeCinemaObserver? _mpcObserver;
     private string? _path;
     private List<PlaylistItem>? _syncPlaylist;
@@ -45,7 +45,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
         _path = path;
         StopObserver();
 
-        _mpc = new MPCHomeCinema($"http://localhost:{port}");
+        _mpc = new MpcConnection(port);
         _jellyfinClient.AddMessageHandler(this);
         await StartObserver();
 
@@ -76,7 +76,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
     {
         StopObserver();
 
-        var mpcObserver = new MPCHomeCinemaObserver(_mpc);
+        var mpcObserver = new MPCHomeCinemaObserver(_mpc!.Inner);
         mpcObserver.PropertyChanged += MpcObserverOnPropertyChanged;
         mpcObserver.Error += MpcObserverOnError;
         try
@@ -116,32 +116,91 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
         {
             await _mpc.GetInfo();
         }
+        catch (MpcNotRespondingException e)
+        {
+            // Something holds MPC's port but doesn't answer: MPC is running and stuck. Starting
+            // another one can't work while the stuck one holds the port, so close it first.
+            _logger.LogWarning("{message}", e.Message);
+            StopObserver();
+            await CloseStuckMpc();
+            await StartMpc();
+        }
         catch (Exception e)
         {
             _logger.LogInformation("MPC is not reachable ({message})", e.Message);
             StopObserver();
-            //Wenn MPC nicht läuft, dann starten probieren
-            if (!string.IsNullOrWhiteSpace(_path) && File.Exists(_path))
-            {
-                _logger.LogInformation("Starting mpc {path}", _path);
-                var p = Process.Start(_path);
-                try
-                {
-                    p.WaitForInputIdle();
-                }
-                catch (InvalidOperationException)
-                {
-                    // No message loop (yet); the web interface wait below covers it
-                }
-
-                await WaitForWebInterface();
-            }
+            await StartMpc();
         }
 
         if (_mpcObserver == null)
         {
             await StartObserver();
         }
+    }
+
+    // Closes the MPC that holds the web interface port without answering. Only MPC processes
+    // started from the configured path are considered, and of those only ones that are stuck:
+    // no window left, or a window that stopped responding. Another MPC that still works (one
+    // the user opened for something else) is left alone.
+    private async Task CloseStuckMpc()
+    {
+        if (string.IsNullOrWhiteSpace(_path))
+        {
+            return;
+        }
+
+        var path = Path.GetFullPath(_path);
+        foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path)))
+        {
+            using (process)
+            {
+                try
+                {
+                    if (!string.Equals(process.MainModule?.FileName, path, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var hasWindow = process.MainWindowHandle != IntPtr.Zero;
+                    if (hasWindow && process.Responding)
+                    {
+                        _logger.LogWarning("MPC (process {pid}) is not answering, but its window still responds; leaving it running", process.Id);
+                        continue;
+                    }
+
+                    _logger.LogWarning("MPC (process {pid}) is stuck ({why}), closing it", process.Id,
+                        hasWindow ? "its window is not responding" : "it has no window left");
+                    process.Kill();
+                    await process.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogWarning("Could not close stuck MPC (process {pid}): {message}", process.Id, e.Message);
+                }
+            }
+        }
+    }
+
+    private async Task StartMpc()
+    {
+        //Wenn MPC nicht läuft, dann starten probieren
+        if (string.IsNullOrWhiteSpace(_path) || !File.Exists(_path))
+        {
+            return;
+        }
+
+        _logger.LogInformation("Starting mpc {path}", _path);
+        using var p = Process.Start(_path);
+        try
+        {
+            p?.WaitForInputIdle(10_000);
+        }
+        catch (InvalidOperationException)
+        {
+            // No message loop (yet); the web interface wait below covers it
+        }
+
+        await WaitForWebInterface();
     }
 
     private async Task WaitForWebInterface()
@@ -166,6 +225,8 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
     {
         //await _jellyfinClient.CloseTranscode(TODO);
         //{"ItemIds":["8fa2e080856823d65e120b0444f8fe15"],"StartPositionTicks":15694430000,"PlayCommand":"PlayNow","ControllingUserId":"1b3df32ba0ca41bda50fc19a02d5a2e1"}
+        _logger.LogInformation("Jellyfin sent {command} for {count} item(s), start at {position}", message.Data.PlayCommand,
+            message.Data.ItemIds?.Count ?? 0, TimeSpan.FromTicks(message.Data.StartPositionTicks ?? 0));
         if (message.Data.PlayCommand == PlayCommand.PlayNow)
         {
             var media = new Media(_jellyfinClient, message.Data.ItemIds, message.Data.StartIndex ?? 0,
@@ -264,6 +325,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
 
     public async Task HandlePlayState(JellyfinWebsockeMessage<PlaystateRequest> message)
     {
+        _logger.LogInformation("Jellyfin sent {command}", message.Data.Command);
         if (_mpc == null)
         {
             return;
@@ -309,7 +371,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
                     throw new ArgumentOutOfRangeException();
             }
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException or MpcNotRespondingException)
         {
             _logger.LogError(ex, "Error handling playState command");
         }
@@ -377,7 +439,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
             return;
         }
 
-        _logger.LogDebug("SyncPlayCommand {command}", syncPlayCommandMessage.Data.Command);
+        _logger.LogInformation("Jellyfin sent SyncPlay {command}", syncPlayCommandMessage.Data.Command);
 
         _syncPlay = false; //Don't send sync play updates while we handle the command
         try
@@ -429,7 +491,7 @@ internal class MpcClient : IMpcClient, IJellyfinMessageHandler
                     throw new ArgumentOutOfRangeException();
             }
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException or MpcNotRespondingException)
         {
             _logger.LogError(ex, "Error handling syncPlay command");
         }
