@@ -4,4 +4,4 @@
 - [ ] Export JellyfinMPCShim.Tray
 - [ ] Zip exported files
 - [ ] Tag version
-- [ ] Upload zip to [GitHub](https://github.com/Trellmor/jellyfin-mpc-shim/releases)
+- [ ] Upload zip to [GitHub](https://github.com/kmacmcfarlane/jellyfin-mpc-shim/releases)
