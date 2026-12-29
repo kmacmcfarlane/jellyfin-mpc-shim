@@ -43,6 +43,8 @@ builder.Services.AddMpcClient(options =>
 {
     options.TempPath = Path.GetFullPath("temp");
 });
+builder.Services.AddSingleton(jellyfinSetting);
+builder.Services.AddSingleton(mpcSettings);
 builder.Services.AddHostedService<Worker>();
 
 var host = builder.Build();
